@@ -4,6 +4,8 @@
 //   TELEGRAM_BOT_TOKEN  – token from @BotFather
 //   TELEGRAM_CHAT_ID    – the owner's chat id
 // Nothing is stored here: the message is forwarded and forgotten.
+// Optional (both set = on): GITHUB_TOKEN + GITHUB_REPO ("owner/repo", private) — each message is also filed as an
+// issue there so it can be tracked; closing the issue lets that repo's workflow tick the Telegram message (👌 + reply).
 
 const ALLOWED_ORIGIN = 'https://janjao56669-cell.github.io';
 const MAX_TEXT = 1000;
@@ -36,6 +38,26 @@ function thaiNow() {
   const d = new Date(Date.now() + 7 * 3600 * 1000);   // UTC+7 (Thailand)
   const p = n => String(n).padStart(2, '0');
   return `${d.getUTCDate()} ${THAI_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear() + 543} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} น.`;
+}
+
+// Best-effort: never fails or delays the feedback by more than a few seconds.
+async function fileIssue({ type, name, platform, appVersion, text, chat, mid }) {
+  const gh = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPO;
+  if (!gh || !repo || type === '🧪 ทดสอบ') return;
+  const first = text.split('\n')[0].slice(0, 70);
+  const body =
+    `**ประเภท:** ${type}\n**จาก:** ${name}\n**เครื่อง:** ${platform}\n**รุ่นแอป:** ${appVersion}\n**เวลา:** ${thaiNow()}\n\n` +
+    text.split('\n').map(l => '> ' + l).join('\n') +
+    (chat && mid ? `\n\n<!-- tg:${chat}:${mid} -->` : '');   // read by the close workflow to react/reply in Telegram
+  try {
+    const r = await fetch(`https://api.github.com/repos/${repo}/issues`, {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${gh}`, Accept: 'application/vnd.github+json', 'User-Agent': 'passbook-api', 'Content-Type': 'application/json' },
+      body: JSON.stringify({ title: `${type.split(' ')[0]} ${first}`, body }),
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!r.ok) console.error('GitHub issue error:', r.status);
+  } catch (e) { console.error('GitHub issue error:', e && e.message); }
 }
 
 export default async function handler(req, res) {
@@ -104,6 +126,7 @@ export default async function handler(req, res) {
       res.status(502).json({ error: 'telegram_error', hint: data.description || 'ส่งเข้า Telegram ไม่สำเร็จ' });
       return;
     }
+    await fileIssue({ type, name, platform, appVersion, text, chat: data.result && data.result.chat && data.result.chat.id, mid: data.result && data.result.message_id });
     res.status(200).json({ ok: true });
   } catch (err) {
     console.error('feedback error:', err && err.message);
