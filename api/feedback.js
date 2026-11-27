@@ -10,6 +10,7 @@
 const ALLOWED_ORIGIN = 'https://janjao56669-cell.github.io';
 const MAX_TEXT = 1000;
 const MAX_NAME = 40;
+const MAX_IMAGES = 3, MAX_IMAGE_BYTES = 1500 * 1024;   // the app sends JPEGs shrunk to 1280 px (~100-400 KB each)
 const TYPES = ['💡 อยากได้ระบบเพิ่ม', '🐞 พบปัญหา', '💬 อื่นๆ', '🧪 ทดสอบ'];
 const PLATFORMS = { ios: 'iPhone/iPad', android: 'Android', desktop: 'คอมพิวเตอร์', other: 'ไม่ทราบ' };
 const THAI_MONTHS = ['ม.ค.', 'ก.พ.', 'มี.ค.', 'เม.ย.', 'พ.ค.', 'มิ.ย.', 'ก.ค.', 'ส.ค.', 'ก.ย.', 'ต.ค.', 'พ.ย.', 'ธ.ค.'];
@@ -40,14 +41,42 @@ function thaiNow() {
   return `${d.getUTCDate()} ${THAI_MONTHS[d.getUTCMonth()]} ${d.getUTCFullYear() + 543} ${p(d.getUTCHours())}:${p(d.getUTCMinutes())} น.`;
 }
 
+// pictures from the app: base64 JPEG/PNG only (checked by their first bytes), at most 3, none too big; anything else is dropped
+function readImages(list) {
+  if (!Array.isArray(list)) return [];
+  return list.slice(0, MAX_IMAGES).map(s => {
+    if (typeof s !== 'string' || s.length > MAX_IMAGE_BYTES * 1.4) return null;
+    const b = Buffer.from(s, 'base64');
+    const jpg = b[0] === 0xFF && b[1] === 0xD8 && b[2] === 0xFF, png = b[0] === 0x89 && b.toString('latin1', 1, 4) === 'PNG';
+    return b.length > 100 && b.length <= MAX_IMAGE_BYTES && (jpg || png) ? { b, type: jpg ? 'image/jpeg' : 'image/png' } : null;
+  }).filter(Boolean);
+}
+// each picture as a photo under the text message; best-effort, returns how many arrived
+async function sendPhotos(token, chatId, mid, images) {
+  let n = 0;
+  for (const [i, img] of images.entries()) {
+    try {
+      const f = new FormData();
+      f.append('chat_id', String(chatId));
+      if (mid) f.append('reply_to_message_id', String(mid));
+      f.append('caption', `📎 รูปที่ ${i + 1}/${images.length}`);
+      f.append('photo', new Blob([img.b], { type: img.type }), `feedback-${i + 1}.${img.type === 'image/png' ? 'png' : 'jpg'}`);
+      const r = await fetch(`https://api.telegram.org/bot${token}/sendPhoto`, { method: 'POST', body: f, signal: AbortSignal.timeout(15000) });
+      if (r.ok) n++; else console.error('Telegram photo error:', r.status);
+    } catch (e) { console.error('Telegram photo error:', e && e.message); }
+  }
+  return n;
+}
+
 // Best-effort: never fails or delays the feedback by more than a few seconds.
-async function fileIssue({ type, name, platform, appVersion, text, chat, mid }) {
+async function fileIssue({ type, name, platform, appVersion, text, chat, mid, photos }) {
   const gh = process.env.GITHUB_TOKEN, repo = process.env.GITHUB_REPO;
   if (!gh || !repo || type === '🧪 ทดสอบ') return;
   const first = text.split('\n')[0].slice(0, 70);
   const body =
     `**ประเภท:** ${type}\n**จาก:** ${name}\n**เครื่อง:** ${platform}\n**รุ่นแอป:** ${appVersion}\n**เวลา:** ${thaiNow()}\n\n` +
     text.split('\n').map(l => '> ' + l).join('\n') +
+    (photos ? `\n\n📎 แนบรูป ${photos} รูป (ดูใน Telegram)` : '') +
     (chat && mid ? `\n\n<!-- tg:${chat}:${mid} -->` : '');   // read by the close workflow to react/reply in Telegram
   try {
     const r = await fetch(`https://api.github.com/repos/${repo}/issues`, {
@@ -106,13 +135,15 @@ export default async function handler(req, res) {
     const platform = PLATFORMS[body.platform] || PLATFORMS.other;
     const appVersion = clean(body.appVersion, 12) || '?';
 
+    const images = readImages(body.images);
     const message =
       `📬 ความคิดเห็นใหม่ — บัญชีต้อการช่าง ${appVersion}\n` +
       `ประเภท: ${type}\n` +
       `จาก: ${name}\n` +
       `เครื่อง: ${platform}\n` +
       `เวลา: ${thaiNow()}\n\n` +
-      text;
+      text +
+      (images.length ? `\n\n📎 แนบรูปมาด้วย ${images.length} รูป (ดูข้อความถัดไป)` : '');
 
     const tg = await fetch(`https://api.telegram.org/bot${token}/sendMessage`, {
       method: 'POST',
@@ -126,7 +157,9 @@ export default async function handler(req, res) {
       res.status(502).json({ error: 'telegram_error', hint: data.description || 'ส่งเข้า Telegram ไม่สำเร็จ' });
       return;
     }
-    await fileIssue({ type, name, platform, appVersion, text, chat: data.result && data.result.chat && data.result.chat.id, mid: data.result && data.result.message_id });
+    const mid = data.result && data.result.message_id;
+    const photos = await sendPhotos(token, chatId, mid, images);
+    await fileIssue({ type, name, platform, appVersion, text, chat: data.result && data.result.chat && data.result.chat.id, mid, photos });
     res.status(200).json({ ok: true });
   } catch (err) {
     console.error('feedback error:', err && err.message);
